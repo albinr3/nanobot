@@ -81,6 +81,7 @@ class CronService:
         store_path: Path,
         on_job: Callable[[CronJob], Coroutine[Any, Any, str | None]] | None = None,
         max_sleep_ms: int = 300_000,  # 5 minutes
+        catch_up_window_s: int = 21_600,  # 6 hours
     ):
         self.store_path = store_path
         self._action_path = store_path.parent / "action.jsonl"
@@ -91,6 +92,7 @@ class CronService:
         self._running = False
         self._timer_active = False
         self.max_sleep_ms = max_sleep_ms
+        self.catch_up_window_ms = max(0, int(catch_up_window_s * 1000))
 
     def _load_jobs(self) -> tuple[list[CronJob], int] | None:
         """Load jobs from disk.
@@ -358,8 +360,77 @@ class CronService:
             return
         now = _now_ms()
         for job in self._store.jobs:
-            if job.enabled:
-                job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
+            if not job.enabled:
+                continue
+
+            if job.schedule.kind == "at":
+                self._restore_one_shot_next_run(job, now)
+                continue
+
+            job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
+
+    def _restore_one_shot_next_run(self, job: CronJob, now_ms: int) -> None:
+        """Restore pending one-shot jobs from schedule.at_ms on startup.
+
+        One-shot jobs should only auto-restore on startup if they have never
+        executed (`last_run_at_ms is None`). This prevents replaying already
+        completed jobs while still recovering jobs that were lost due to
+        `nextRunAtMs` being null after a restart.
+        """
+        if job.state.last_run_at_ms is not None:
+            job.state.next_run_at_ms = None
+            return
+        self._set_one_shot_next_run(job, now_ms)
+
+    def _set_one_shot_next_run(self, job: CronJob, now_ms: int) -> None:
+        """Set one-shot next run from its canonical schedule.at_ms value."""
+        at_ms = job.schedule.at_ms
+        if at_ms is None:
+            job.state.next_run_at_ms = None
+            return
+
+        job.state.next_run_at_ms = at_ms
+        self._apply_one_shot_catch_up_policy(job, now_ms)
+
+    def _apply_one_shot_catch_up_policy(self, job: CronJob, now_ms: int) -> None:
+        """Skip stale one-shot jobs that exceeded the configured catch-up window."""
+        at_ms = job.schedule.at_ms
+        if at_ms is None or at_ms > now_ms:
+            return
+
+        late_ms = now_ms - at_ms
+        if late_ms <= self.catch_up_window_ms:
+            return
+
+        reason = (
+            "skipped_missed_window: "
+            f"late_by_ms={late_ms} exceeds catch_up_window_ms={self.catch_up_window_ms}"
+        )
+        self._mark_job_skipped(job, now_ms, reason)
+        logger.warning(
+            "Cron: skipped_missed_window job '{}' ({}) late_ms={} late_minutes={:.2f} catch_up_window_ms={}",
+            job.name,
+            job.id,
+            late_ms,
+            late_ms / 60_000,
+            self.catch_up_window_ms,
+        )
+
+    def _mark_job_skipped(self, job: CronJob, run_at_ms: int, reason: str) -> None:
+        """Persist skipped execution for auditability."""
+        job.state.last_status = "skipped"
+        job.state.last_error = reason
+        job.state.last_run_at_ms = run_at_ms
+        job.state.next_run_at_ms = None
+        job.enabled = False
+        job.updated_at_ms = run_at_ms
+        job.state.run_history.append(CronRunRecord(
+            run_at_ms=run_at_ms,
+            status="skipped",
+            duration_ms=0,
+            error=reason,
+        ))
+        job.state.run_history = job.state.run_history[-self._MAX_RUN_HISTORY:]
 
     def _get_next_wake_ms(self) -> int | None:
         """Get the earliest next run time across all jobs."""
@@ -421,6 +492,15 @@ class CronService:
         """Execute a single job."""
         start_ms = _now_ms()
         logger.info("Cron: executing job '{}' ({})", job.name, job.id)
+        if job.schedule.kind == "at" and job.schedule.at_ms is not None and start_ms > job.schedule.at_ms:
+            late_ms = start_ms - job.schedule.at_ms
+            logger.warning(
+                "Cron: executed_late job '{}' ({}) late_ms={} late_minutes={:.2f}",
+                job.name,
+                job.id,
+                late_ms,
+                late_ms / 60_000,
+            )
 
         try:
             if self.on_job:
@@ -566,7 +646,11 @@ class CronService:
                 job.enabled = enabled
                 job.updated_at_ms = _now_ms()
                 if enabled:
-                    job.state.next_run_at_ms = _compute_next_run(job.schedule, _now_ms())
+                    now = _now_ms()
+                    if job.schedule.kind == "at":
+                        self._set_one_shot_next_run(job, now)
+                    else:
+                        job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
                 else:
                     job.state.next_run_at_ms = None
                 if self._running:
@@ -619,7 +703,11 @@ class CronService:
 
         job.updated_at_ms = _now_ms()
         if job.enabled:
-            job.state.next_run_at_ms = _compute_next_run(job.schedule, _now_ms())
+            now = _now_ms()
+            if job.schedule.kind == "at":
+                self._set_one_shot_next_run(job, now)
+            else:
+                job.state.next_run_at_ms = _compute_next_run(job.schedule, now)
 
         if self._running:
             self._save_store()

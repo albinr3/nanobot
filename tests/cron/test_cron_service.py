@@ -627,3 +627,161 @@ async def test_list_jobs_during_on_job_does_not_cause_stale_reload(tmp_path) -> 
         next_run = j["state"]["nextRunAtMs"]
         assert next_run is not None
         assert next_run > now_ms, f"Job '{j['name']}' next_run should be in the future"
+
+
+@pytest.mark.asyncio
+async def test_at_job_due_within_catch_up_window_executes_once_on_startup(tmp_path) -> None:
+    store_path = tmp_path / "cron" / "jobs.json"
+    now_ms = int(time.time() * 1000)
+
+    # Seed a pending one-shot job that lost nextRunAtMs.
+    seed = CronService(store_path)
+    seed._running = True
+    seed._load_store()
+    job = seed.add_job(
+        name="due-within-window",
+        schedule=CronSchedule(kind="at", at_ms=now_ms - 2_000),
+        message="hello",
+    )
+    job.state.next_run_at_ms = None
+    seed._save_store()
+    seed.stop()
+
+    calls: list[str] = []
+
+    async def on_job(j: CronJob) -> None:
+        calls.append(j.id)
+
+    service = CronService(
+        store_path,
+        on_job=on_job,
+        max_sleep_ms=100,
+        catch_up_window_s=3_600,
+    )
+    await service.start()
+    try:
+        await _wait_until(lambda: len(calls) == 1, timeout=0.8)
+        await asyncio.sleep(0.2)
+        assert calls == [job.id]
+
+        loaded = service.get_job(job.id)
+        assert loaded is not None
+        assert loaded.state.last_status == "ok"
+        assert loaded.state.last_run_at_ms is not None
+        assert loaded.state.next_run_at_ms is None
+        assert loaded.state.run_history[-1].status == "ok"
+    finally:
+        service.stop()
+
+
+@pytest.mark.asyncio
+async def test_at_job_past_catch_up_window_is_skipped_on_startup(tmp_path) -> None:
+    store_path = tmp_path / "cron" / "jobs.json"
+    now_ms = int(time.time() * 1000)
+
+    seed = CronService(store_path)
+    seed._running = True
+    seed._load_store()
+    job = seed.add_job(
+        name="due-outside-window",
+        schedule=CronSchedule(kind="at", at_ms=now_ms - 8 * 3_600_000),
+        message="hello",
+    )
+    job.state.next_run_at_ms = None
+    seed._save_store()
+    seed.stop()
+
+    calls: list[str] = []
+
+    async def on_job(j: CronJob) -> None:
+        calls.append(j.id)
+
+    service = CronService(
+        store_path,
+        on_job=on_job,
+        max_sleep_ms=100,
+        catch_up_window_s=3_600,
+    )
+    await service.start()
+    try:
+        await asyncio.sleep(0.2)
+        assert calls == []
+
+        loaded = service.get_job(job.id)
+        assert loaded is not None
+        assert loaded.enabled is False
+        assert loaded.state.next_run_at_ms is None
+        assert loaded.state.last_status == "skipped"
+        assert loaded.state.last_run_at_ms is not None
+        assert loaded.state.last_error is not None
+        assert "skipped_missed_window" in loaded.state.last_error
+        assert loaded.state.run_history[-1].status == "skipped"
+    finally:
+        service.stop()
+
+
+@pytest.mark.asyncio
+async def test_at_job_future_next_run_survives_restart(tmp_path) -> None:
+    store_path = tmp_path / "cron" / "jobs.json"
+    now_ms = int(time.time() * 1000)
+    at_ms = now_ms + 30 * 60_000
+
+    seed = CronService(store_path)
+    seed._running = True
+    seed._load_store()
+    job = seed.add_job(
+        name="future-at",
+        schedule=CronSchedule(kind="at", at_ms=at_ms),
+        message="hello",
+    )
+    job.state.next_run_at_ms = None
+    seed._save_store()
+    seed.stop()
+
+    service = CronService(store_path, max_sleep_ms=100)
+    await service.start()
+    try:
+        loaded = service.get_job(job.id)
+        assert loaded is not None
+        assert loaded.state.last_run_at_ms is None
+        assert loaded.state.next_run_at_ms == at_ms
+    finally:
+        service.stop()
+
+    service2 = CronService(store_path, max_sleep_ms=100)
+    await service2.start()
+    try:
+        loaded2 = service2.get_job(job.id)
+        assert loaded2 is not None
+        assert loaded2.state.last_run_at_ms is None
+        assert loaded2.state.next_run_at_ms == at_ms
+    finally:
+        service2.stop()
+
+
+def test_enable_and_update_at_jobs_use_schedule_at_for_next_run(tmp_path) -> None:
+    service = CronService(tmp_path / "cron" / "jobs.json")
+    service._running = True
+    service._load_store()
+
+    now_ms = int(time.time() * 1000)
+    first_at_ms = now_ms + 20 * 60_000
+    second_at_ms = now_ms + 40 * 60_000
+
+    job = service.add_job(
+        name="at-next-run",
+        schedule=CronSchedule(kind="at", at_ms=first_at_ms),
+        message="hello",
+    )
+    service.enable_job(job.id, enabled=False)
+    enabled = service.enable_job(job.id, enabled=True)
+    assert enabled is not None
+    assert enabled.state.next_run_at_ms == first_at_ms
+
+    updated = service.update_job(
+        job.id,
+        schedule=CronSchedule(kind="at", at_ms=second_at_ms),
+    )
+    assert isinstance(updated, CronJob)
+    assert updated.state.next_run_at_ms == second_at_ms
+    service.stop()

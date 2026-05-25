@@ -747,8 +747,9 @@ def test_agent_uses_workspace_directory_for_cron_store(monkeypatch, tmp_path: Pa
     monkeypatch.setattr("nanobot.bus.queue.MessageBus", lambda: object())
 
     class _FakeCron:
-        def __init__(self, store_path: Path) -> None:
+        def __init__(self, store_path: Path, **_kwargs) -> None:
             seen["cron_store"] = store_path
+            seen["catch_up_window_s"] = _kwargs.get("catch_up_window_s")
 
     class _FakeAgentLoop:
         @classmethod
@@ -771,6 +772,7 @@ def test_agent_uses_workspace_directory_for_cron_store(monkeypatch, tmp_path: Pa
 
     assert result.exit_code == 0
     assert seen["cron_store"] == config.workspace_path / "cron" / "jobs.json"
+    assert seen["catch_up_window_s"] == config.agents.defaults.catch_up_window_s
 
 
 def test_agent_workspace_override_does_not_migrate_legacy_cron(
@@ -797,7 +799,7 @@ def test_agent_workspace_override_does_not_migrate_legacy_cron(
     monkeypatch.setattr("nanobot.config.paths.get_cron_dir", lambda: legacy_dir)
 
     class _FakeCron:
-        def __init__(self, store_path: Path) -> None:
+        def __init__(self, store_path: Path, **_kwargs) -> None:
             seen["cron_store"] = store_path
 
     class _FakeAgentLoop:
@@ -853,7 +855,7 @@ def test_agent_custom_config_workspace_does_not_migrate_legacy_cron(
     monkeypatch.setattr("nanobot.config.paths.get_cron_dir", lambda: legacy_dir)
 
     class _FakeCron:
-        def __init__(self, store_path: Path) -> None:
+        def __init__(self, store_path: Path, **_kwargs) -> None:
             seen["cron_store"] = store_path
 
     class _FakeAgentLoop:
@@ -1092,8 +1094,9 @@ def test_gateway_uses_workspace_directory_for_cron_store(monkeypatch, tmp_path: 
     seen: dict[str, Path] = {}
 
     class _StopCron:
-        def __init__(self, store_path: Path) -> None:
+        def __init__(self, store_path: Path, **_kwargs) -> None:
             seen["cron_store"] = store_path
+            seen["catch_up_window_s"] = _kwargs.get("catch_up_window_s")
             raise _StopGatewayError("stop")
 
     _patch_cli_command_runtime(
@@ -1108,6 +1111,7 @@ def test_gateway_uses_workspace_directory_for_cron_store(monkeypatch, tmp_path: 
 
     assert isinstance(result.exception, _StopGatewayError)
     assert seen["cron_store"] == config.workspace_path / "cron" / "jobs.json"
+    assert seen["catch_up_window_s"] == config.agents.defaults.catch_up_window_s
 
 
 def test_gateway_cron_evaluator_receives_scheduled_reminder_context(
@@ -1160,7 +1164,7 @@ def test_gateway_cron_evaluator_receives_scheduled_reminder_context(
     monkeypatch.setattr("nanobot.session.manager.SessionManager", _FakeSessionManager)
 
     class _FakeCron:
-        def __init__(self, _store_path: Path) -> None:
+        def __init__(self, _store_path: Path, **_kwargs) -> None:
             self.on_job = None
             seen["cron"] = self
 
@@ -1301,7 +1305,7 @@ def test_gateway_cron_job_suppresses_intermediate_progress(
     monkeypatch.setattr("nanobot.session.manager.SessionManager", lambda _workspace: object())
 
     class _FakeCron:
-        def __init__(self, _store_path: Path) -> None:
+        def __init__(self, _store_path: Path, **_kwargs) -> None:
             self.on_job = None
             seen["cron"] = self
 
@@ -1386,7 +1390,7 @@ def test_gateway_workspace_override_does_not_migrate_legacy_cron(
     seen: dict[str, Path] = {}
 
     class _StopCron:
-        def __init__(self, store_path: Path) -> None:
+        def __init__(self, store_path: Path, **_kwargs) -> None:
             seen["cron_store"] = store_path
             raise _StopGatewayError("stop")
 
@@ -1425,7 +1429,7 @@ def test_gateway_custom_config_workspace_does_not_migrate_legacy_cron(
     seen: dict[str, Path] = {}
 
     class _StopCron:
-        def __init__(self, store_path: Path) -> None:
+        def __init__(self, store_path: Path, **_kwargs) -> None:
             seen["cron_store"] = store_path
             raise _StopGatewayError("stop")
 
@@ -1574,7 +1578,7 @@ def test_gateway_health_endpoint_binds_and_serves_expected_responses(
             return None
 
     class _FakeCronService:
-        def __init__(self, _store_path: Path) -> None:
+        def __init__(self, _store_path: Path, **_kwargs) -> None:
             self.on_job = None
 
         async def start(self) -> None:
